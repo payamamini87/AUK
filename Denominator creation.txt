@@ -1,0 +1,960 @@
+library(data.table)
+library(lubridate)
+
+setDTthreads(8)
+
+root <- Path
+
+patients <- fread(path_pats,colClasses = list(character = raw_date_cols))
+
+# Women
+patients <- patients[gender == 2L & acceptable == 1L]
+patients[, trans_m_to_f := FALSE]
+patients[trans_exclusion, on = "patid", trans_m_to_f := TRUE]
+patients <- patients[trans_m_to_f == FALSE]
+
+patients[, .(
+  women_acceptable_after_trans_exclusion_n = .N,
+  transgender_removed_n = sum(trans_m_to_f)
+)]
+
+
+# Dates
+for (v in raw_date_cols) {
+  patients[, (v) := as.IDate(
+    get(v),
+    format = "%d/%m/%Y"
+  )]
+}
+
+
+
+
+patients[, deathdate := fifelse(
+  is.na(emis_ddate),
+  cprd_ddate,
+  fifelse(
+    is.na(cprd_ddate),
+    emis_ddate,
+    pmin(emis_ddate, cprd_ddate)
+  )
+)]
+
+patients[, followup_start := pmax(
+  regstartdate,
+  uts,
+  na.rm = TRUE
+)]
+
+patients[, followup_end := fifelse(
+  is.na(deathdate),
+  pmin(regenddate, lcd, na.rm = TRUE),
+  pmin(regenddate, lcd, deathdate, na.rm = TRUE)
+)]
+
+patients[, valid_followup_period :=
+           !is.na(followup_start) &
+           !is.na(followup_end) &
+           followup_end >= followup_start
+]
+
+
+
+
+# prevalence Denominator file creation
+library(data.table)
+library(lubridate)
+
+age_on_index <- function(dob, index_date) {
+  floor(time_length(interval(dob, index_date), unit = "years"))
+}
+
+analysis_years <- 2013:2025
+
+prev_denom_list <- vector("list", length(analysis_years))
+names(prev_denom_list) <- as.character(analysis_years)
+
+for (yr in analysis_years) {
+  
+  idx <- as.IDate(sprintf("%d-01-01", yr))
+  
+  annual <- copy(patients)
+  
+  annual[, `:=`(
+    year = yr,
+    index_date = idx
+  )]
+  
+  annual[, age := age_on_index(dob_approx, index_date)]
+  
+  annual[, `:=`(
+    
+    # Rule 3: ≥12 months registration before 1 January
+    registered_12m =
+      regstartdate <= (index_date %m-% months(12)),
+    
+    # Rule 4: observable follow-up on 1 January
+    under_followup_on_index =
+      followup_start <= index_date &
+      followup_end >= index_date,
+    
+    # Rule 5: age 35–60 on 1 January
+    age_eligible =
+      age >= 35L & age <= 60L
+  )]
+  
+  annual[, prev_eligible :=
+           registered_12m &
+           under_followup_on_index &
+           age_eligible
+  ]
+  
+  prev_denom_list[[as.character(yr)]] <- annual[
+    prev_eligible == TRUE,
+    .(
+      patid,
+      pracid,
+      region,
+      year,
+      index_date,
+      
+      yob,
+      mob,
+      dob_approx,
+      age,
+      
+      regstartdate,
+      regenddate,
+      uts,
+      lcd,
+      deathdate,
+      followup_start,
+      followup_end,
+      
+      registered_12m,
+      under_followup_on_index,
+      age_eligible,
+      prev_eligible
+    )
+  ]
+  
+  message(
+    "Year ", yr,
+    ": prevalence denominator = ",
+    format(nrow(prev_denom_list[[as.character(yr)]]), big.mark = ",")
+  )
+  
+  rm(annual)
+  gc()
+}
+
+
+denom_prev_patient_year_2013_2025 <- rbindlist(
+  prev_denom_list,
+  use.names = TRUE,
+  fill = TRUE
+)
+
+setkey(
+  denom_prev_patient_year_2013_2025,
+  patid,
+  year
+)
+
+stopifnot(
+  !anyDuplicated(
+    denom_prev_patient_year_2013_2025,
+    by = c("patid", "year")
+  )
+)
+
+
+
+
+#Table
+denom_prev_annual_2013_2025 <- denom_prev_patient_year_2013_2025[
+  ,
+  .(
+    prevalence_denominator_n = .N,
+    age_median = median(age),
+    age_q1 = quantile(age, 0.25),
+    age_q3 = quantile(age, 0.75),
+    age_min = min(age),
+    age_max = max(age)
+  ),
+  by = year
+]
+
+stopifnot(
+  all(denom_prev_annual_2013_2025$age_min >= 35L),
+  all(denom_prev_annual_2013_2025$age_max <= 60L)
+)
+
+View(denom_prev_annual_2013_2025)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+library(data.table)
+library(lubridate)
+
+setDTthreads(8)
+
+# ============================================================
+# 1. PATHS AND RELOAD SAVED OBJECTS
+# ============================================================
+
+base_dir <- Path2
+
+path_denom_prev <- file.path(
+  base_dir,
+  "denom_prev_patient_year_2013_2025.rds"
+)
+
+path_prev_master <- file.path(
+  base_dir,
+  "obj1_prev_master_2013_2025.rds"
+)
+
+path_msk_flags <- file.path(
+  base_dir,
+  "msk_patient_year_flags_2013_2025.rds"
+)
+
+path_hrt_flags <- file.path(
+  base_dir,
+  "hrt_patient_year_flags_2013_2025.rds"
+)
+
+path_meno_flags <- file.path(
+  base_dir,
+  "meno_patient_year_flags_2013_2025.rds"
+)
+
+path_inc_base <- file.path(
+  base_dir,
+  "denom_inc_base_patient_year_2013_2025.rds"
+)
+
+output_dir <- base_dir
+
+denom_prev_patient_year_2013_2025 <- readRDS(path_denom_prev)
+obj1_prev_master_2013_2025 <- readRDS(path_prev_master)
+
+msk_patient_year_flags_2013_2025 <- readRDS(path_msk_flags)
+hrt_patient_year_flags_2013_2025 <- readRDS(path_hrt_flags)
+meno_patient_year_flags_2013_2025 <- readRDS(path_meno_flags)
+
+denom_inc_base_patient_year_2013_2025 <- readRDS(path_inc_base)
+
+# ============================================================
+# 2. BASIC CHECKS
+# ============================================================
+
+setDT(denom_prev_patient_year_2013_2025)
+setDT(obj1_prev_master_2013_2025)
+
+setDT(msk_patient_year_flags_2013_2025)
+setDT(hrt_patient_year_flags_2013_2025)
+setDT(meno_patient_year_flags_2013_2025)
+
+setDT(denom_inc_base_patient_year_2013_2025)
+
+stopifnot(
+  !anyDuplicated(
+    obj1_prev_master_2013_2025,
+    by = c("patid", "year")
+  ),
+  
+  !anyDuplicated(
+    msk_patient_year_flags_2013_2025,
+    by = c("patid", "year")
+  ),
+  
+  !anyDuplicated(
+    hrt_patient_year_flags_2013_2025,
+    by = c("patid", "year")
+  ),
+  
+  !anyDuplicated(
+    meno_patient_year_flags_2013_2025,
+    by = c("patid", "year")
+  )
+)
+
+required_prev_columns <- c(
+  "patid",
+  "year",
+  "index_date",
+  "regstartdate",
+  "msk_current",
+  "meno_diag_current",
+  "meno_symptom_current",
+  "hrt_current",
+  "menopause_hrt_current"
+)
+
+missing_prev_columns <- setdiff(
+  required_prev_columns,
+  names(obj1_prev_master_2013_2025)
+)
+
+if (length(missing_prev_columns) > 0L) {
+  stop(
+    "The prevalence master is missing required columns: ",
+    paste(missing_prev_columns, collapse = ", ")
+  )
+}
+
+# ============================================================
+# 3. CREATE INCIDENCE-MASTER BACKBONE
+# ============================================================
+
+obj1_inc_master_2015_2025 <- copy(
+  obj1_prev_master_2013_2025[
+    year %between% c(2015L, 2025L)
+  ]
+)
+
+setkey(obj1_inc_master_2015_2025, patid, year)
+
+# 24-month registration status:
+# based on registration date
+
+obj1_inc_master_2015_2025[
+  ,
+  registered_24m :=
+    regstartdate <= (index_date %m-% months(24))
+]
+
+obj1_inc_master_2015_2025[
+  ,
+  inc_base_eligible := registered_24m
+]
+
+stopifnot(
+  !anyDuplicated(
+    obj1_inc_master_2015_2025,
+    by = c("patid", "year")
+  )
+)
+
+# ============================================================
+# 4. PREPARE EVENT TABLES
+# ============================================================
+
+meno_events <- copy(
+  meno_patient_year_flags_2013_2025[
+    ,
+    .(
+      patid,
+      year,
+      meno_diag_current,
+      meno_symptom_current
+    )
+  ]
+)
+
+hrt_events <- copy(
+  hrt_patient_year_flags_2013_2025[
+    ,
+    .(
+      patid,
+      year,
+      hrt_current
+    )
+  ]
+)
+
+msk_events <- copy(
+  msk_patient_year_flags_2013_2025[
+    ,
+    .(
+      patid,
+      year,
+      msk_current,
+      msk_ia_current,
+      msk_nonia_current,
+      msk_regional_current
+    )
+  ]
+)
+
+event_flag_vars <- c(
+  "meno_diag_current",
+  "meno_symptom_current"
+)
+
+for (v in event_flag_vars) {
+  meno_events[
+    is.na(get(v)),
+    (v) := FALSE
+  ]
+}
+
+hrt_events[
+  is.na(hrt_current),
+  hrt_current := FALSE
+]
+
+event_flag_vars <- c(
+  "msk_current",
+  "msk_ia_current",
+  "msk_nonia_current",
+  "msk_regional_current"
+)
+
+for (v in event_flag_vars) {
+  msk_events[
+    is.na(get(v)),
+    (v) := FALSE
+  ]
+}
+
+# ============================================================
+# 5. FUNCTION TO CREATE PRIOR-24-MONTH HISTORY FLAGS
+# ============================================================
+
+make_prior_24m_flag <- function(
+    source_dt,
+    source_flag,
+    output_flag,
+    min_target_year = 2015L,
+    max_target_year = 2025L
+) {
+  
+  prior_source <- source_dt[
+    get(source_flag) == TRUE,
+    .(
+      patid,
+      source_year = as.integer(year)
+    )
+  ]
+  
+  prior_source <- unique(prior_source)
+  
+  if (nrow(prior_source) == 0L) {
+    out <- source_dt[0, .(patid)]
+    out[, year := integer()]
+    out[, (output_flag) := logical()]
+    return(out)
+  }
+  
+  prior_flags <- rbindlist(
+    list(
+      prior_source[
+        ,
+        .(
+          patid,
+          year = source_year + 1L
+        )
+      ],
+      
+      prior_source[
+        ,
+        .(
+          patid,
+          year = source_year + 2L
+        )
+      ]
+    ),
+    use.names = TRUE
+  )
+  
+  prior_flags <- unique(
+    prior_flags[
+      year %between% c(min_target_year, max_target_year)
+    ]
+  )
+  
+  prior_flags[
+    ,
+    (output_flag) := TRUE
+  ]
+  
+  prior_flags
+}
+
+# ============================================================
+# 6. CREATE ALL PRIOR-24-MONTH FLAGS
+# ============================================================
+
+msk_prior_24m <- make_prior_24m_flag(
+  source_dt = msk_events,
+  source_flag = "msk_current",
+  output_flag = "msk_prior_24m"
+)
+
+msk_ia_prior_24m <- make_prior_24m_flag(
+  source_dt = msk_events,
+  source_flag = "msk_ia_current",
+  output_flag = "msk_ia_prior_24m"
+)
+
+msk_nonia_prior_24m <- make_prior_24m_flag(
+  source_dt = msk_events,
+  source_flag = "msk_nonia_current",
+  output_flag = "msk_nonia_prior_24m"
+)
+
+msk_regional_prior_24m <- make_prior_24m_flag(
+  source_dt = msk_events,
+  source_flag = "msk_regional_current",
+  output_flag = "msk_regional_prior_24m"
+)
+
+meno_diag_prior_24m <- make_prior_24m_flag(
+  source_dt = meno_events,
+  source_flag = "meno_diag_current",
+  output_flag = "meno_diag_prior_24m"
+)
+
+meno_symptom_prior_24m <- make_prior_24m_flag(
+  source_dt = meno_events,
+  source_flag = "meno_symptom_current",
+  output_flag = "meno_symptom_prior_24m"
+)
+
+hrt_prior_24m <- make_prior_24m_flag(
+  source_dt = hrt_events,
+  source_flag = "hrt_current",
+  output_flag = "hrt_prior_24m"
+)
+
+# ============================================================
+# 7. JOIN PRIOR FLAGS INTO INCIDENCE MASTER
+# ============================================================
+
+prior_tables <- list(
+  msk_prior_24m,
+  msk_ia_prior_24m,
+  msk_nonia_prior_24m,
+  msk_regional_prior_24m,
+  meno_diag_prior_24m,
+  meno_symptom_prior_24m,
+  hrt_prior_24m
+)
+
+for (prior_dt in prior_tables) {
+  
+  flag_name <- setdiff(
+    names(prior_dt),
+    c("patid", "year")
+  )
+  
+  if (length(flag_name) != 1L) {
+    stop(
+      "Each prior-history table must contain one flag only."
+    )
+  }
+  
+  setkey(prior_dt, patid, year)
+  
+  obj1_inc_master_2015_2025[
+    prior_dt,
+    on = .(patid, year),
+    (flag_name) := TRUE
+  ]
+}
+
+prior_flag_vars <- c(
+  "msk_prior_24m",
+  "msk_ia_prior_24m",
+  "msk_nonia_prior_24m",
+  "msk_regional_prior_24m",
+  "meno_diag_prior_24m",
+  "meno_symptom_prior_24m",
+  "hrt_prior_24m"
+)
+
+for (v in prior_flag_vars) {
+  obj1_inc_master_2015_2025[
+    is.na(get(v)),
+    (v) := FALSE
+  ]
+}
+
+obj1_inc_master_2015_2025[
+  ,
+  meno_hrt_prior_24m :=
+    meno_diag_prior_24m |
+    meno_symptom_prior_24m |
+    hrt_prior_24m
+]
+
+# ============================================================
+# 8. OUTCOME-SPECIFIC INCIDENCE DENOMINATORS
+# ============================================================
+
+obj1_inc_master_2015_2025[
+  ,
+  `:=`(
+    msk_inc_denominator =
+      inc_base_eligible &
+      !msk_prior_24m,
+    
+    msk_ia_inc_denominator =
+      inc_base_eligible &
+      !msk_ia_prior_24m,
+    
+    msk_nonia_inc_denominator =
+      inc_base_eligible &
+      !msk_nonia_prior_24m,
+    
+    msk_regional_inc_denominator =
+      inc_base_eligible &
+      !msk_regional_prior_24m,
+    
+    meno_diag_inc_denominator =
+      inc_base_eligible &
+      !meno_diag_prior_24m,
+    
+    meno_symptom_inc_denominator =
+      inc_base_eligible &
+      !meno_symptom_prior_24m,
+    
+    hrt_inc_denominator =
+      inc_base_eligible &
+      !hrt_prior_24m,
+    
+    meno_hrt_inc_denominator =
+      inc_base_eligible &
+      !meno_hrt_prior_24m
+  )
+]
+
+# ============================================================
+# 9. INCIDENT FLAGS
+# ============================================================
+
+obj1_inc_master_2015_2025[
+  ,
+  `:=`(
+    msk_incident =
+      msk_inc_denominator &
+      msk_current,
+    
+    msk_ia_incident =
+      msk_ia_inc_denominator &
+      msk_ia_current,
+    
+    msk_nonia_incident =
+      msk_nonia_inc_denominator &
+      msk_nonia_current,
+    
+    msk_regional_incident =
+      msk_regional_inc_denominator &
+      msk_regional_current,
+    
+    meno_diag_incident =
+      meno_diag_inc_denominator &
+      meno_diag_current,
+    
+    meno_symptom_incident =
+      meno_symptom_inc_denominator &
+      meno_symptom_current,
+    
+    hrt_incident =
+      hrt_inc_denominator &
+      hrt_current,
+    
+    menopause_hrt_incident =
+      meno_hrt_inc_denominator &
+      menopause_hrt_current
+  )
+]
+
+# ============================================================
+# 10. GROUPS A / B / C
+#
+# Group A: incident MSK with no menopause/HRT in that year.
+# Group B: incident menopause/HRT with no MSK in that year.
+# Group C: incident co-recording, clean for both domains.
+# ============================================================
+# 1. Create group-specific denominators
+obj1_inc_master_2015_2025[
+  ,
+  `:=`(
+    group_a_denominator =
+      msk_inc_denominator &
+      !menopause_hrt_current,
+    
+    group_b_denominator =
+      meno_hrt_inc_denominator &
+      !msk_current,
+    
+    group_c_denominator =
+      inc_base_eligible &
+      !msk_prior_24m &
+      !meno_hrt_prior_24m
+  )
+]
+
+# 2. Create incident numerators as subsets of their denominators
+obj1_inc_master_2015_2025[
+  ,
+  `:=`(
+    group_a_incident =
+      group_a_denominator &
+      msk_current,
+    
+    group_b_incident =
+      group_b_denominator &
+      menopause_hrt_current,
+    
+    group_c_incident =
+      group_c_denominator &
+      msk_current &
+      menopause_hrt_current
+  )
+]
+
+# ============================================================
+# 11. INTERNAL VALIDATION
+# ============================================================
+
+stopifnot(
+  !anyDuplicated(
+    obj1_inc_master_2015_2025,
+    by = c("patid", "year")
+  ),
+  
+  all(
+    obj1_inc_master_2015_2025[
+      ,
+      !msk_incident | msk_inc_denominator
+    ]
+  ),
+  
+  all(
+    obj1_inc_master_2015_2025[
+      ,
+      !meno_diag_incident | meno_diag_inc_denominator
+    ]
+  ),
+  
+  all(
+    obj1_inc_master_2015_2025[
+      ,
+      !meno_symptom_incident | meno_symptom_inc_denominator
+    ]
+  ),
+  
+  all(
+    obj1_inc_master_2015_2025[
+      ,
+      !hrt_incident | hrt_inc_denominator
+    ]
+  ),
+  
+  all(
+    obj1_inc_master_2015_2025[
+      ,
+      !menopause_hrt_incident | meno_hrt_inc_denominator
+    ]
+  ),
+  
+  all(
+    obj1_inc_master_2015_2025[
+      ,
+      !group_a_incident | group_a_denominator
+    ]
+  ),
+  
+  all(
+    obj1_inc_master_2015_2025[
+      ,
+      !group_b_incident | group_b_denominator
+    ]
+  ),
+  
+  all(
+    obj1_inc_master_2015_2025[
+      ,
+      !group_c_incident | group_c_denominator
+    ]
+  )
+)
+
+# ============================================================
+# 12. ANNUAL VALIDATION TABLE
+# ============================================================
+
+inc_validation_annual_2015_2025 <- obj1_inc_master_2015_2025[
+  ,
+  .(
+    prevalence_denominator_n = .N,
+    
+    incidence_base_denominator_n =
+      sum(inc_base_eligible),
+    
+    excluded_not_24m_n =
+      sum(!inc_base_eligible),
+    
+    msk_denominator_n =
+      sum(msk_inc_denominator),
+    
+    msk_incident_n =
+      sum(msk_incident),
+    
+    msk_ia_denominator_n =
+      sum(msk_ia_inc_denominator),
+    
+    msk_ia_incident_n =
+      sum(msk_ia_incident),
+    
+    msk_nonia_denominator_n =
+      sum(msk_nonia_inc_denominator),
+    
+    msk_nonia_incident_n =
+      sum(msk_nonia_incident),
+    
+    msk_regional_denominator_n =
+      sum(msk_regional_inc_denominator),
+    
+    msk_regional_incident_n =
+      sum(msk_regional_incident),
+    
+    meno_diag_denominator_n =
+      sum(meno_diag_inc_denominator),
+    
+    meno_diag_incident_n =
+      sum(meno_diag_incident),
+    
+    meno_symptom_denominator_n =
+      sum(meno_symptom_inc_denominator),
+    
+    meno_symptom_incident_n =
+      sum(meno_symptom_incident),
+    
+    hrt_denominator_n =
+      sum(hrt_inc_denominator),
+    
+    hrt_incident_n =
+      sum(hrt_incident),
+    
+    meno_hrt_denominator_n =
+      sum(meno_hrt_inc_denominator),
+    
+    menopause_hrt_incident_n =
+      sum(menopause_hrt_incident),
+    
+    group_a_denominator_n =
+      sum(group_a_denominator),
+    
+    group_a_incident_n =
+      sum(group_a_incident),
+    
+    group_b_denominator_n =
+      sum(group_b_denominator),
+    
+    group_b_incident_n =
+      sum(group_b_incident),
+    
+    group_c_denominator_n =
+      sum(group_c_denominator),
+    
+    group_c_incident_n =
+      sum(group_c_incident)
+  ),
+  by = year
+]
+
+stopifnot(
+  all(
+    inc_validation_annual_2015_2025$msk_incident_n <=
+      inc_validation_annual_2015_2025$msk_denominator_n
+  ),
+  
+  all(
+    inc_validation_annual_2015_2025$meno_diag_incident_n <=
+      inc_validation_annual_2015_2025$meno_diag_denominator_n
+  ),
+  
+  all(
+    inc_validation_annual_2015_2025$meno_symptom_incident_n <=
+      inc_validation_annual_2015_2025$meno_symptom_denominator_n
+  ),
+  
+  all(
+    inc_validation_annual_2015_2025$hrt_incident_n <=
+      inc_validation_annual_2015_2025$hrt_denominator_n
+  ),
+  
+  all(
+    inc_validation_annual_2015_2025$menopause_hrt_incident_n <=
+      inc_validation_annual_2015_2025$meno_hrt_denominator_n
+  ),
+  
+  all(
+    inc_validation_annual_2015_2025$group_a_incident_n <=
+      inc_validation_annual_2015_2025$group_a_denominator_n
+  ),
+  
+  all(
+    inc_validation_annual_2015_2025$group_b_incident_n <=
+      inc_validation_annual_2015_2025$group_b_denominator_n
+  ),
+  
+  all(
+    inc_validation_annual_2015_2025$group_c_incident_n <=
+      inc_validation_annual_2015_2025$group_c_denominator_n
+  )
+)
+
+# ============================================================
+# 13. CRUDE INCIDENCE PER 10,000
+# ============================================================
+
+inc_validation_annual_2015_2025[
+  ,
+  `:=`(
+    msk_incidence_per_10000 =
+      10000 * msk_incident_n /
+      msk_denominator_n,
+    
+    meno_diag_incidence_per_10000 =
+      10000 * meno_diag_incident_n /
+      meno_diag_denominator_n,
+    
+    meno_symptom_incidence_per_10000 =
+      10000 * meno_symptom_incident_n /
+      meno_symptom_denominator_n,
+    
+    hrt_incidence_per_10000 =
+      10000 * hrt_incident_n /
+      hrt_denominator_n,
+    
+    menopause_hrt_incidence_per_10000 =
+      10000 * menopause_hrt_incident_n /
+      meno_hrt_denominator_n,
+    
+    group_a_incidence_per_10000 =
+      10000 * group_a_incident_n /
+      group_a_denominator_n,
+    
+    group_b_incidence_per_10000 =
+      10000 * group_b_incident_n /
+      group_b_denominator_n,
+    
+    group_c_incidence_per_10000 =
+      10000 * group_c_incident_n /
+      group_c_denominator_n
+  )
+]
+
+
+

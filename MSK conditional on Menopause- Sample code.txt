@@ -1,0 +1,223 @@
+library(data.table)
+library(dplyr)
+library(knitr)
+library(kableExtra)
+library(ggplot2)
+library(scales)
+
+prev_master <- prev_master[
+  year %between% c(2015, 2025)
+]
+
+# ------------------------------------------------------------------------------
+# Helper functions
+# ------------------------------------------------------------------------------
+
+flag1 <- function(x) {
+  !is.na(x) & x %in% c(TRUE, 1L, 1)
+}
+
+rate_ci <- function(n, d, multiplier = 10000) {
+  p <- n / d
+  rate <- multiplier * p
+  se <- multiplier * sqrt(p * (1 - p) / d)
+  lcl <- pmax(0, rate - 1.96 * se)
+  ucl <- rate + 1.96 * se
+  
+  sprintf("%.2f (%.2f, %.2f)", rate, lcl, ucl)
+}
+
+# ------------------------------------------------------------------------------
+# Analysis dataset
+# ------------------------------------------------------------------------------
+
+prev_dt <- copy(prev_master)[
+  flag1(prev_eligible)
+]
+
+# Denominator groups
+prev_dt[
+  ,
+  `:=`(
+    denom_all_eligible = flag1(prev_eligible),
+    
+    denom_any_meno_hrt = flag1(menopause_hrt_current),
+    
+    denom_meno_with_hrt = (
+      flag1(menopause_hrt_current) &
+        flag1(hrt_current)
+    ),
+    
+    denom_meno_without_hrt = (
+      flag1(menopause_hrt_current) &
+        !flag1(hrt_current)
+    )
+  )
+]
+
+
+
+
+
+
+
+
+
+calc_msk_subgroup_prev <- function(dt, denom_var, denom_label) {
+  
+  denom_dt <- dt[
+    get(denom_var) == TRUE,
+    .(
+      denominator_n = .N
+    ),
+    by = year
+  ]
+  
+  num_dt <- rbindlist(
+    list(
+      dt[
+        get(denom_var) == TRUE & flag1(msk_ia_current),
+        .(cases_n = .N),
+        by = year
+      ][
+        ,
+        msk_subgroup := "Inflammatory arthritis/IMID"
+      ],
+      
+      dt[
+        get(denom_var) == TRUE & flag1(msk_nonia_current),
+        .(cases_n = .N),
+        by = year
+      ][
+        ,
+        msk_subgroup := "Non-inflammatory MSK diagnosis"
+      ],
+      
+      dt[
+        get(denom_var) == TRUE & flag1(msk_regional_current),
+        .(cases_n = .N),
+        by = year
+      ][
+        ,
+        msk_subgroup := "Regional MSK pain/pain phenotype"
+      ]
+    ),
+    use.names = TRUE
+  )
+  
+  out <- merge(
+    CJ(
+      year = sort(unique(dt$year)),
+      msk_subgroup = c(
+        "Inflammatory arthritis/IMID",
+        "Non-inflammatory MSK diagnosis",
+        "Regional MSK pain/pain phenotype"
+      )
+    ),
+    num_dt,
+    by = c("year", "msk_subgroup"),
+    all.x = TRUE
+  )
+  
+  out[is.na(cases_n), cases_n := 0L]
+  
+  out <- merge(
+    out,
+    denom_dt,
+    by = "year",
+    all.x = TRUE
+  )
+  
+  out[
+    ,
+    `:=`(
+      denominator_group = denom_label,
+      rate_per_10000 = 10000 * cases_n / denominator_n,
+      rate_ci = rate_ci(cases_n, denominator_n)
+    )
+  ]
+  
+  out[]
+}
+
+# ------------------------------------------------------------------------------
+# Calculate prevalence under the four denominator groups
+# ------------------------------------------------------------------------------
+
+msk_subgroup_prev_table <- rbindlist(
+  list(
+    calc_msk_subgroup_prev(
+      prev_dt,
+      "denom_all_eligible",
+      "All eligible women"
+    ),
+    
+    calc_msk_subgroup_prev(
+      prev_dt,
+      "denom_any_meno_hrt",
+      "Any menopause/HRT code"
+    ),
+    
+    calc_msk_subgroup_prev(
+      prev_dt,
+      "denom_meno_with_hrt",
+      "Menopause/HRT with HRT"
+    ),
+    
+    calc_msk_subgroup_prev(
+      prev_dt,
+      "denom_meno_without_hrt",
+      "Menopause/HRT without HRT"
+    )
+  ),
+  use.names = TRUE
+)
+
+# ------------------------------------------------------------------------------
+# Display table
+# ------------------------------------------------------------------------------
+
+msk_subgroup_prev_display <- copy(msk_subgroup_prev_table)[
+  ,
+  .(
+    Year = year,
+    `Denominator group` = denominator_group,
+    `MSK subgroup` = msk_subgroup,
+    `Denominator N` = denominator_n,
+    `MSK subgroup n` = cases_n,
+    `Prevalence per 10,000` = rate_ci
+  )
+]
+
+msk_subgroup_prev_display[
+  ,
+  `:=`(
+    `Denominator N` = format(`Denominator N`, big.mark = ",", scientific = FALSE),
+    `MSK subgroup n` = format(`MSK subgroup n`, big.mark = ",", scientific = FALSE)
+  )
+]
+
+msk_subgroup_prev_display %>%
+  kable(
+    format = "html",
+    escape = FALSE,
+    align = c("c", "l", "l", "r", "r", "c"),
+    caption = "Annual prevalence of MSK subgroups by menopause/HRT denominator group, 2015–2025"
+  ) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed", "responsive"),
+    full_width = TRUE,
+    position = "center",
+    font_size = 12
+  ) %>%
+  row_spec(0, bold = TRUE, color = "white", background = "#7A3E65") %>%
+  scroll_box(width = "100%", height = "600px")
+
+
+
+
+
+
+
+
+
